@@ -1,0 +1,921 @@
+From a7b0ac60fc9b0b9a8d3ca7cb94268f420842e3cb Mon Sep 17 00:00:00 2001
+From: Mahmoud <noreply@example.invalid>
+Date: Sat, 12 Dec 2026 12:44:47 +0000
+Subject: [PATCH] Keep chosen shows and movies out of MDBList sync
+
+Per-user exclude collections, libraries and picked titles. Excluded items
+are left out of every sync, live push and scrobble, and nothing already on
+MDBList is removed for them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../SyncExclusionsTests.cs                    |  63 ++++
+ .../Configuration/UserSyncConfig.cs           |  38 +++
+ .../Configuration/configPage.html             | 274 +++++++++++++++++-
+ .../Events/LiveSyncService.cs                 |  12 +
+ .../Events/PlaybackScrobbleService.cs         |   9 +-
+ .../Library/LibrarySnapshot.cs                |  57 +++-
+ .../Library/SyncExclusions.cs                 | 142 +++++++++
+ .../Sync/CollectionSync.cs                    |   3 +-
+ Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs   |   3 +-
+ .../Sync/SyncOrchestrator.cs                  |   5 +
+ .../Sync/SyncPayloadBuilder.cs                |  12 +-
+ Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs   |   3 +-
+ 12 files changed, 607 insertions(+), 14 deletions(-)
+ create mode 100644 Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs
+ create mode 100644 Jellyfin.Plugin.MDBList/Library/SyncExclusions.cs
+
+diff --git a/Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs b/Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs
+new file mode 100644
+index 0000000..8fbd678
+--- /dev/null
++++ b/Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs
+@@ -0,0 +1,63 @@
++using System;
++using System.Collections.ObjectModel;
++using Jellyfin.Plugin.MDBList.Configuration;
++using Jellyfin.Plugin.MDBList.Library;
++using MediaBrowser.Controller.Entities.Movies;
++using MediaBrowser.Controller.Entities.TV;
++using Xunit;
++
++namespace Jellyfin.Plugin.MDBList.Tests;
++
++/// <summary>
++/// Exercises <see cref="SyncExclusions"/>: a picked movie or show is kept out
++/// of sync, a show's pick covers its seasons and episodes, and nothing else
++/// is affected.
++/// </summary>
++public class SyncExclusionsTests
++{
++    private static SyncExclusions Rules(params Guid[] itemIds)
++    {
++        var config = new UserSyncConfig { ExcludedItemIds = new Collection<Guid>(itemIds) };
++        return SyncExclusions.For(config, libraryManager: null);
++    }
++
++    [Fact]
++    public void NoConfig_ExcludesNothing()
++    {
++        var rules = SyncExclusions.For(null, libraryManager: null);
++        Assert.True(rules.IsEmpty);
++        Assert.False(rules.IsExcluded(new Movie { Id = Guid.NewGuid() }));
++    }
++
++    [Fact]
++    public void PickedMovie_IsExcluded_OtherMovieIsNot()
++    {
++        var picked = Guid.NewGuid();
++        var rules = Rules(picked);
++        Assert.True(rules.IsExcluded(new Movie { Id = picked }));
++        Assert.False(rules.IsExcluded(new Movie { Id = Guid.NewGuid() }));
++    }
++
++    [Fact]
++    public void PickedShow_ExcludesItsEpisodesAndSeasons()
++    {
++        var show = Guid.NewGuid();
++        var rules = Rules(show);
++        Assert.True(rules.IsExcluded(new Series { Id = show }));
++        Assert.True(rules.IsExcluded(new Season { Id = Guid.NewGuid(), SeriesId = show }));
++        Assert.True(rules.IsExcluded(new Episode { Id = Guid.NewGuid(), SeriesId = show }));
++    }
++
++    [Fact]
++    public void EpisodeOfAnotherShow_IsNotExcluded()
++    {
++        var rules = Rules(Guid.NewGuid());
++        Assert.False(rules.IsExcluded(new Episode { Id = Guid.NewGuid(), SeriesId = Guid.NewGuid() }));
++    }
++
++    [Fact]
++    public void NullItem_IsNotExcluded()
++    {
++        Assert.False(Rules(Guid.NewGuid()).IsExcluded(null));
++    }
++}
+diff --git a/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs b/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs
+index 4cfab57..ca08882 100644
+--- a/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs
++++ b/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs
+@@ -1,4 +1,6 @@
+ using System;
++using System.Collections.ObjectModel;
++using System.Diagnostics.CodeAnalysis;
+ 
+ namespace Jellyfin.Plugin.MDBList.Configuration;
+ 
+@@ -86,4 +88,40 @@ public class UserSyncConfig
+     /// diff-and-reconcile flow -- either can be on without the other.
+     /// </summary>
+     public bool ScrobblingEnabled { get; set; } = true;
++
++    /// <summary>
++    /// Gets or sets the movies and TV shows this user keeps out of MDBList
++    /// sync, by Jellyfin item id. A show's id covers all of its episodes.
++    /// Excluded items are never pushed (watched, ratings, collection),
++    /// never scrobbled, and nothing pulled from MDBList is applied to them.
++    /// Whatever MDBList already holds for them is left alone: excluding an
++    /// item never pushes a removal for it.
++    /// </summary>
++    [SuppressMessage("Design", "CA2227:CollectionPropertiesShouldBeReadOnly", Justification = "Must be settable for System.Text.Json to populate it via Jellyfin's own config API -- see PluginConfiguration.Users.")]
++    public Collection<Guid> ExcludedItemIds { get; set; } = new();
++
++    /// <summary>
++    /// Gets or sets the libraries this user keeps out of MDBList sync, by
++    /// the library's (collection folder's) Jellyfin item id. Every movie
++    /// and episode in them is treated as in <see cref="ExcludedItemIds"/>.
++    /// </summary>
++    [SuppressMessage("Design", "CA2227:CollectionPropertiesShouldBeReadOnly", Justification = "Must be settable for System.Text.Json to populate it via Jellyfin's own config API -- see PluginConfiguration.Users.")]
++    public Collection<Guid> ExcludedLibraryIds { get; set; } = new();
++
++    /// <summary>
++    /// Gets or sets the Jellyfin collections (box sets) whose movies and
++    /// shows this user keeps out of MDBList sync -- e.g. one for shows and one
++    /// for movies. The easy way to exclude hundreds of titles: multi-select
++    /// them in Jellyfin and "Add to collection". Read fresh on every sync and
++    /// live event, so adding or removing a title takes effect straight away.
++    /// </summary>
++    [SuppressMessage("Design", "CA2227:CollectionPropertiesShouldBeReadOnly", Justification = "Must be settable for System.Text.Json to populate it via Jellyfin's own config API -- see PluginConfiguration.Users.")]
++    public Collection<Guid> ExcludedCollectionIds { get; set; } = new();
++
++    /// <summary>
++    /// Gets or sets the single exclude collection from fork version 1.1.0.0,
++    /// before more than one could be picked. Still honored, and folded into
++    /// <see cref="ExcludedCollectionIds"/> by the config page on its next save.
++    /// </summary>
++    public Guid ExcludedCollectionId { get; set; }
+ }
+diff --git a/Jellyfin.Plugin.MDBList/Configuration/configPage.html b/Jellyfin.Plugin.MDBList/Configuration/configPage.html
+index d116494..fd7c8c9 100644
+--- a/Jellyfin.Plugin.MDBList/Configuration/configPage.html
++++ b/Jellyfin.Plugin.MDBList/Configuration/configPage.html
+@@ -68,6 +68,24 @@
+                         <span>Sync after library scan</span>
+                     </label>
+ 
++                    <h2>Keep out of sync</h2>
++                    <div class="fieldDescription">Movies, shows and libraries picked here are never sent to MDBList: no watched status, ratings, collection or scrobbles, and nothing from MDBList is applied to them. Whatever MDBList already has for them is left as it is. Changes apply after you press Save.</div>
++
++                    <h3>Exclude collections</h3>
++                    <div class="fieldDescription">Every movie and show in the ticked collections is kept out of sync (a show covers all its episodes). Tick as many as you like, e.g. one for shows and one for movies. Easiest for many titles: in a library, select several posters and choose Add to collection. Adding or removing titles takes effect on the next sync, with no need to save here again.</div>
++                    <div id="excludeCollections"></div>
++
++                    <h3>Libraries</h3>
++                    <div id="excludeLibraries"></div>
++
++                    <h3>Movies and shows</h3>
++                    <div class="inputContainer">
++                        <input is="emby-input" type="text" id="txtExcludeSearch" label="Search for a movie or show to exclude" autocomplete="off" />
++                    </div>
++                    <div id="excludeSearchResults"></div>
++                    <p id="excludedEmpty" class="fieldDescription">No movies or shows excluded.</p>
++                    <div id="excludedItems"></div>
++
+                     <div>
+                         <button is="emby-button" id="btnSaveSettings" type="button" class="raised block emby-button">
+                             <span>Save</span>
+@@ -88,9 +106,226 @@
+             var MDBListConfig = {
+                 pluginUniqueId: 'cbca79d7-ecde-4030-833c-3862f3c3a737',
+                 pollTimer: null,
+-                users: []
++                users: [],
++                libraries: [],
++                excludedItems: [],
++                searchTimer: null,
++                searchSeq: 0
+             };
+ 
++            function mdblistNormId(id) {
++                return String(id || '').replace(/-/g, '').toLowerCase();
++            }
++
++            function mdblistItemLabel(item) {
++                var kind = item.Type === 'Series' ? 'Show' : 'Movie';
++                return (item.Name || 'Unknown') + (item.ProductionYear ? ' (' + item.ProductionYear + ')' : '') + ' - ' + kind;
++            }
++
++            function mdblistItemRow(label, buttonText, onClick) {
++                var row = document.createElement('div');
++                row.className = 'listItem';
++                row.style.display = 'flex';
++                row.style.alignItems = 'center';
++                row.style.justifyContent = 'space-between';
++                row.style.padding = '0.3em 0';
++                var text = document.createElement('span');
++                text.textContent = label;
++                var button = document.createElement('button');
++                button.setAttribute('is', 'emby-button');
++                button.type = 'button';
++                button.className = 'raised emby-button';
++                button.textContent = buttonText;
++                button.addEventListener('click', onClick);
++                row.appendChild(text);
++                row.appendChild(button);
++                return row;
++            }
++
++            function mdblistRenderExcludedItems(page) {
++                var container = page.querySelector('#excludedItems');
++                container.innerHTML = '';
++                MDBListConfig.excludedItems.forEach(function (item) {
++                    container.appendChild(mdblistItemRow(mdblistItemLabel(item), 'Remove', function () {
++                        MDBListConfig.excludedItems = MDBListConfig.excludedItems.filter(function (i) {
++                            return mdblistNormId(i.Id) !== mdblistNormId(item.Id);
++                        });
++                        mdblistRenderExcludedItems(page);
++                    }));
++                });
++                page.querySelector('#excludedEmpty').classList.toggle('hide', MDBListConfig.excludedItems.length > 0);
++            }
++
++            function mdblistRenderLibraries(page, userConfig) {
++                var excluded = ((userConfig && userConfig.ExcludedLibraryIds) || []).map(mdblistNormId);
++                var container = page.querySelector('#excludeLibraries');
++                container.innerHTML = '';
++                MDBListConfig.libraries.forEach(function (lib) {
++                    var label = document.createElement('label');
++                    label.className = 'emby-checkbox-label';
++                    var box = document.createElement('input');
++                    box.setAttribute('is', 'emby-checkbox');
++                    box.type = 'checkbox';
++                    box.className = 'chkExcludeLibrary';
++                    box.setAttribute('data-id', lib.ItemId);
++                    box.checked = excluded.indexOf(mdblistNormId(lib.ItemId)) !== -1;
++                    var text = document.createElement('span');
++                    text.textContent = lib.Name;
++                    label.appendChild(box);
++                    label.appendChild(text);
++                    container.appendChild(label);
++                });
++                if (!MDBListConfig.libraries.length) {
++                    container.textContent = 'No movie or TV libraries found.';
++                }
++            }
++
++            function mdblistLoadCollections(page, userId, userConfig) {
++                var container = page.querySelector('#excludeCollections');
++                var emptyId = '00000000000000000000000000000000';
++                var current = ((userConfig && userConfig.ExcludedCollectionIds) || []).map(mdblistNormId);
++                // The single collection picked in fork 1.1.0.0 carries over.
++                var legacy = mdblistNormId(userConfig && userConfig.ExcludedCollectionId);
++                if (legacy && legacy !== emptyId && current.indexOf(legacy) === -1) {
++                    current.push(legacy);
++                }
++
++                current = current.filter(function (id) {
++                    return id && id !== emptyId;
++                });
++
++                function addBox(id, name) {
++                    var label = document.createElement('label');
++                    label.className = 'emby-checkbox-label';
++                    var box = document.createElement('input');
++                    box.setAttribute('is', 'emby-checkbox');
++                    box.type = 'checkbox';
++                    box.className = 'chkExcludeCollection';
++                    box.setAttribute('data-id', id);
++                    box.checked = current.indexOf(mdblistNormId(id)) !== -1;
++                    var text = document.createElement('span');
++                    text.textContent = name;
++                    label.appendChild(box);
++                    label.appendChild(text);
++                    container.appendChild(label);
++                }
++
++                function fill(collections) {
++                    container.innerHTML = '';
++                    var seen = [];
++                    collections.forEach(function (c) {
++                        seen.push(mdblistNormId(c.Id));
++                        addBox(c.Id, c.Name);
++                    });
++                    current.forEach(function (id) {
++                        if (seen.indexOf(id) === -1) {
++                            // Kept so a save doesn't silently drop it.
++                            addBox(id, 'Collection not found (' + id + ')');
++                        }
++                    });
++                    if (!container.children.length) {
++                        container.textContent = 'No collections yet. Create one with Add to collection in a library.';
++                    }
++                }
++
++                fill([]);
++                ApiClient.getJSON(ApiClient.getUrl('Items', {
++                    userId: userId,
++                    IncludeItemTypes: 'BoxSet',
++                    Recursive: true,
++                    SortBy: 'SortName',
++                    EnableImages: false
++                })).then(function (result) {
++                    fill((result && result.Items) || []);
++                }).catch(function () {
++                    fill([]);
++                });
++            }
++
++            function mdblistLoadExcluded(page, userId, userConfig) {
++                var ids = (userConfig && userConfig.ExcludedItemIds) || [];
++                MDBListConfig.excludedItems = [];
++                page.querySelector('#txtExcludeSearch').value = '';
++                page.querySelector('#excludeSearchResults').innerHTML = '';
++                mdblistRenderExcludedItems(page);
++                if (!ids.length) {
++                    return;
++                }
++
++                ApiClient.getJSON(ApiClient.getUrl('Items', {
++                    userId: userId,
++                    Ids: ids.join(','),
++                    Fields: 'ProductionYear',
++                    EnableImages: false
++                })).then(function (result) {
++                    var found = (result && result.Items) || [];
++                    MDBListConfig.excludedItems = ids.map(function (id) {
++                        var match = found.filter(function (i) {
++                            return mdblistNormId(i.Id) === mdblistNormId(id);
++                        })[0];
++                        // Kept even when the item is gone or hidden from this
++                        // user, so a save doesn't silently drop it.
++                        return match || { Id: id, Name: 'Item not found (' + mdblistNormId(id) + ')', Type: '' };
++                    });
++                    mdblistRenderExcludedItems(page);
++                }).catch(function () {
++                    MDBListConfig.excludedItems = ids.map(function (id) {
++                        return { Id: id, Name: 'Item ' + mdblistNormId(id), Type: '' };
++                    });
++                    mdblistRenderExcludedItems(page);
++                });
++            }
++
++            function mdblistSearch(page) {
++                var term = page.querySelector('#txtExcludeSearch').value.trim();
++                var results = page.querySelector('#excludeSearchResults');
++                var seq = ++MDBListConfig.searchSeq;
++                if (term.length < 2) {
++                    results.innerHTML = '';
++                    return;
++                }
++
++                ApiClient.getJSON(ApiClient.getUrl('Items', {
++                    userId: page.querySelector('#selectUser').value,
++                    SearchTerm: term,
++                    IncludeItemTypes: 'Movie,Series',
++                    Recursive: true,
++                    Limit: 15,
++                    Fields: 'ProductionYear',
++                    EnableImages: false
++                })).then(function (result) {
++                    if (seq !== MDBListConfig.searchSeq) {
++                        return;
++                    }
++
++                    results.innerHTML = '';
++                    var items = (result && result.Items) || [];
++                    if (!items.length) {
++                        results.textContent = 'Nothing found.';
++                        return;
++                    }
++
++                    items.forEach(function (item) {
++                        var already = MDBListConfig.excludedItems.some(function (i) {
++                            return mdblistNormId(i.Id) === mdblistNormId(item.Id);
++                        });
++                        if (already) {
++                            return;
++                        }
++
++                        results.appendChild(mdblistItemRow(mdblistItemLabel(item), 'Exclude', function () {
++                            MDBListConfig.excludedItems.push({ Id: item.Id, Name: item.Name, Type: item.Type, ProductionYear: item.ProductionYear });
++                            mdblistRenderExcludedItems(page);
++                            mdblistSearch(page);
++                        }));
++                    });
++                }).catch(function () {
++                    if (seq === MDBListConfig.searchSeq) {
++                        results.textContent = 'Search failed.';
++                    }
++                });
++            }
++
+             function mdblistUserConfig(config, userId) {
+                 return (config.Users || []).filter(function (u) {
+                     return u.JellyfinUserId === userId;
+@@ -138,6 +373,9 @@
+                     var connected = !!(userConfig && userConfig.AccessToken);
+                     mdblistRenderStatus(page, connected);
+                     mdblistRenderSettings(page, userConfig);
++                    mdblistRenderLibraries(page, userConfig);
++                    mdblistLoadExcluded(page, userId, userConfig);
++                    mdblistLoadCollections(page, userId, userConfig);
+                     if (connected) {
+                         mdblistRefreshStatus(page, userId);
+                     }
+@@ -194,8 +432,15 @@
+             document.querySelector('#MDBListConfigPage').addEventListener('pageshow', function () {
+                 var page = this;
+                 Dashboard.showLoadingMsg();
+-                ApiClient.getUsers().then(function (users) {
++                Promise.all([
++                    ApiClient.getUsers(),
++                    ApiClient.getJSON(ApiClient.getUrl('Library/VirtualFolders')).catch(function () { return []; })
++                ]).then(function (loaded) {
++                    var users = loaded[0];
+                     MDBListConfig.users = users;
++                    MDBListConfig.libraries = (loaded[1] || []).filter(function (lib) {
++                        return !lib.CollectionType || ['movies', 'tvshows', 'mixed', 'homevideos'].indexOf(lib.CollectionType) !== -1;
++                    });
+                     var select = page.querySelector('#selectUser');
+                     select.innerHTML = users.map(function (u) {
+                         return '<option value="' + u.Id + '">' + u.Name + '</option>';
+@@ -205,6 +450,17 @@
+                 });
+             });
+ 
++            document.querySelector('#txtExcludeSearch').addEventListener('input', function () {
++                var page = document.querySelector('#MDBListConfigPage');
++                if (MDBListConfig.searchTimer) {
++                    clearTimeout(MDBListConfig.searchTimer);
++                }
++
++                MDBListConfig.searchTimer = setTimeout(function () {
++                    mdblistSearch(page);
++                }, 300);
++            });
++
+             document.querySelector('#selectUser').addEventListener('change', function () {
+                 mdblistStopPolling();
+                 document.querySelector('#deviceCodeBlock').classList.add('hide');
+@@ -275,6 +531,20 @@
+                     userConfig.ScrobblingEnabled = page.querySelector('#chkScrobbling').checked;
+                     userConfig.IgnoreThumbRatings = page.querySelector('#chkIgnoreThumbs').checked;
+                     userConfig.SyncAfterLibraryScan = page.querySelector('#chkSyncAfterScan').checked;
++                    userConfig.ExcludedCollectionIds = Array.prototype.map.call(page.querySelectorAll('.chkExcludeCollection'), function (box) {
++                        return box.checked ? box.getAttribute('data-id') : null;
++                    }).filter(function (id) {
++                        return !!id;
++                    });
++                    userConfig.ExcludedCollectionId = '00000000-0000-0000-0000-000000000000';
++                    userConfig.ExcludedItemIds = MDBListConfig.excludedItems.map(function (i) {
++                        return i.Id;
++                    });
++                    userConfig.ExcludedLibraryIds = Array.prototype.map.call(page.querySelectorAll('.chkExcludeLibrary'), function (box) {
++                        return box.checked ? box.getAttribute('data-id') : null;
++                    }).filter(function (id) {
++                        return !!id;
++                    });
+ 
+                     ApiClient.updatePluginConfiguration(MDBListConfig.pluginUniqueId, config).then(function () {
+                         Dashboard.hideLoadingMsg();
+diff --git a/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs b/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs
+index 6e90ee1..ed90941 100644
+--- a/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs
++++ b/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs
+@@ -41,6 +41,7 @@ public class LiveSyncService
+ 
+     private readonly IUserManager _userManager;
+     private readonly IUserDataManager _userDataManager;
++    private readonly ILibraryManager _libraryManager;
+     private readonly OAuthService _oauthService;
+     private readonly WatchedSync _watchedSync;
+     private readonly RatingsSync _ratingsSync;
+@@ -52,6 +53,7 @@ public class LiveSyncService
+     /// </summary>
+     /// <param name="userManager">Instance of the <see cref="IUserManager"/> interface.</param>
+     /// <param name="userDataManager">Instance of the <see cref="IUserDataManager"/> interface.</param>
++    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
+     /// <param name="oauthService">Instance of the <see cref="OAuthService"/>.</param>
+     /// <param name="watchedSync">Instance of the <see cref="WatchedSync"/>.</param>
+     /// <param name="ratingsSync">Instance of the <see cref="RatingsSync"/>.</param>
+@@ -60,6 +62,7 @@ public class LiveSyncService
+     public LiveSyncService(
+         IUserManager userManager,
+         IUserDataManager userDataManager,
++        ILibraryManager libraryManager,
+         OAuthService oauthService,
+         WatchedSync watchedSync,
+         RatingsSync ratingsSync,
+@@ -68,6 +71,7 @@ public class LiveSyncService
+     {
+         _userManager = userManager;
+         _userDataManager = userDataManager;
++        _libraryManager = libraryManager;
+         _oauthService = oauthService;
+         _watchedSync = watchedSync;
+         _ratingsSync = ratingsSync;
+@@ -144,6 +148,14 @@ public class LiveSyncService
+ 
+     private async Task HandleAsync(Guid userId, BaseItem item, UserItemData userData, bool pushWatched, bool pushRating, DateTime? finishedAt)
+     {
++        // Checked here, off the caller's thread: a library exclusion looks up
++        // the item's library, which needn't hold up an API request.
++        if (SyncExclusions.ForUser(userId, _libraryManager).IsExcluded(item))
++        {
++            _logger.LogDebug("MDBList live push for {ItemName} skipped - excluded from sync", item.Name);
++            return;
++        }
++
+         var handle = _orchestrator.TryLock();
+         if (handle is null)
+         {
+diff --git a/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs b/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs
+index fc1af3f..b866a67 100644
+--- a/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs
++++ b/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs
+@@ -54,6 +54,7 @@ public sealed class PlaybackScrobbleService
+ 
+     private readonly OAuthService _oauthService;
+     private readonly MDBListApiClient _apiClient;
++    private readonly ILibraryManager _libraryManager;
+     private readonly ILogger<PlaybackScrobbleService> _logger;
+     private readonly ConcurrentDictionary<string, SessionState> _sessions = new(StringComparer.Ordinal);
+ 
+@@ -66,11 +67,13 @@ public sealed class PlaybackScrobbleService
+     /// </summary>
+     /// <param name="oauthService">Instance of the <see cref="OAuthService"/>.</param>
+     /// <param name="apiClient">Instance of the <see cref="MDBListApiClient"/>.</param>
++    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
+     /// <param name="logger">Instance of the <see cref="ILogger{PlaybackScrobbleService}"/> interface.</param>
+-    public PlaybackScrobbleService(OAuthService oauthService, MDBListApiClient apiClient, ILogger<PlaybackScrobbleService> logger)
++    public PlaybackScrobbleService(OAuthService oauthService, MDBListApiClient apiClient, ILibraryManager libraryManager, ILogger<PlaybackScrobbleService> logger)
+     {
+         _oauthService = oauthService;
+         _apiClient = apiClient;
++        _libraryManager = libraryManager;
+         _logger = logger;
+     }
+ 
+@@ -215,6 +218,10 @@ public sealed class PlaybackScrobbleService
+             userIds.RemoveAll(id => _pausedUntil.TryGetValue(id, out var until) && now < until);
+         }
+ 
++        // A user who excluded this movie, its show or its library gets no
++        // scrobble for it; other users on the same session still do.
++        userIds.RemoveAll(id => SyncExclusions.ForUser(id, _libraryManager).IsExcluded(e.Item));
++
+         if (userIds.Count == 0)
+         {
+             return;
+diff --git a/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs b/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
+index 3c691f6..23280b7 100644
+--- a/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
++++ b/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
+@@ -21,6 +21,7 @@ public class LibrarySnapshot
+     private readonly Dictionary<string, SnapshotItem> _episodeIndex = new(StringComparer.Ordinal);
+     private readonly List<SnapshotItem> _movies = [];
+     private readonly List<SnapshotItem> _episodes = [];
++    private readonly HashSet<string> _excludedKeys = new(StringComparer.Ordinal);
+ 
+     /// <summary>
+     /// Gets every movie in the snapshot, whether or not it mapped to any
+@@ -46,18 +47,34 @@ public class LibrarySnapshot
+     /// </summary>
+     public int UnmappableEpisodeCount { get; private set; }
+ 
++    /// <summary>
++    /// Gets the count of movies and episodes left out because the user
++    /// excluded them (or their show or library) from sync.
++    /// </summary>
++    public int ExcludedCount { get; private set; }
++
++    /// <summary>
++    /// Gets the canonical sync keys of every excluded movie and episode -- so
++    /// a push diff can tell "excluded" apart from "gone from the library" and
++    /// leave what MDBList already holds for them alone, rather than pushing
++    /// a removal.
++    /// </summary>
++    public IReadOnlySet<string> ExcludedKeys => _excludedKeys;
++
+     /// <summary>
+     /// Builds a snapshot of one Jellyfin user's movie and episode library.
+     /// </summary>
+     /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
+     /// <param name="userDataManager">Instance of the <see cref="IUserDataManager"/> interface.</param>
+     /// <param name="user">The Jellyfin user whose watched/rating state to read.</param>
++    /// <param name="exclusions">The user's exclusion rules; null reads them from the plugin's configuration.</param>
+     /// <returns>The built snapshot.</returns>
+-    public static LibrarySnapshot Build(ILibraryManager libraryManager, IUserDataManager userDataManager, User user)
++    public static LibrarySnapshot Build(ILibraryManager libraryManager, IUserDataManager userDataManager, User user, SyncExclusions? exclusions = null)
+     {
++        exclusions ??= SyncExclusions.ForUser(user.Id, libraryManager);
+         var snapshot = new LibrarySnapshot();
+-        snapshot.AddMovies(libraryManager, userDataManager, user);
+-        snapshot.AddEpisodes(libraryManager, userDataManager, user);
++        snapshot.AddMovies(libraryManager, userDataManager, user, exclusions);
++        snapshot.AddEpisodes(libraryManager, userDataManager, user, exclusions);
+         return snapshot;
+     }
+ 
+@@ -85,7 +102,7 @@ public class LibrarySnapshot
+         return ItemKeys.FindEpisodeMatch(_episodeIndex, showIds, season, episode, episodeIds);
+     }
+ 
+-    private void AddMovies(ILibraryManager libraryManager, IUserDataManager userDataManager, User user)
++    private void AddMovies(ILibraryManager libraryManager, IUserDataManager userDataManager, User user, SyncExclusions exclusions)
+     {
+         var query = new InternalItemsQuery
+         {
+@@ -104,6 +121,18 @@ public class LibrarySnapshot
+                 continue;
+             }
+ 
++            if (exclusions.IsExcluded(item))
++            {
++                ExcludedCount++;
++                var excludedKey = ItemKeys.CanonicalMovieKey(ids);
++                if (excludedKey is not null)
++                {
++                    _excludedKeys.Add(excludedKey);
++                }
++
++                continue;
++            }
++
+             var userData = userDataManager.GetUserData(user, item);
+             var record = new SnapshotItem
+             {
+@@ -128,7 +157,7 @@ public class LibrarySnapshot
+         }
+     }
+ 
+-    private void AddEpisodes(ILibraryManager libraryManager, IUserDataManager userDataManager, User user)
++    private void AddEpisodes(ILibraryManager libraryManager, IUserDataManager userDataManager, User user, SyncExclusions exclusions)
+     {
+         var query = new InternalItemsQuery
+         {
+@@ -154,10 +183,26 @@ public class LibrarySnapshot
+                 continue;
+             }
+ 
+-            var userData = userDataManager.GetUserData(user, episode);
+             var season = episode.ParentIndexNumber;
+             var startNumber = episode.IndexNumber.Value;
+ 
++            if (exclusions.IsExcluded(episode))
++            {
++                ExcludedCount++;
++                for (var number = startNumber; number <= (episode.IndexNumberEnd ?? startNumber); number++)
++                {
++                    var excludedKey = ItemKeys.CanonicalEpisodeKey(showIds, season, number);
++                    if (excludedKey is not null)
++                    {
++                        _excludedKeys.Add(excludedKey);
++                    }
++                }
++
++                continue;
++            }
++
++            var userData = userDataManager.GetUserData(user, episode);
++
+             // The file's own provider ids (if any) describe one specific
+             // episode, even when IndexNumberEnd below covers a range (a
+             // multi-episode file) -- only meaningful for the first number
+diff --git a/Jellyfin.Plugin.MDBList/Library/SyncExclusions.cs b/Jellyfin.Plugin.MDBList/Library/SyncExclusions.cs
+new file mode 100644
+index 0000000..84892b8
+--- /dev/null
++++ b/Jellyfin.Plugin.MDBList/Library/SyncExclusions.cs
+@@ -0,0 +1,142 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Jellyfin.Plugin.MDBList.Configuration;
++using MediaBrowser.Controller.Entities;
++using MediaBrowser.Controller.Entities.Movies;
++using MediaBrowser.Controller.Entities.TV;
++using MediaBrowser.Controller.Library;
++
++namespace Jellyfin.Plugin.MDBList.Library;
++
++/// <summary>
++/// One linked user's "keep out of MDBList" rules -- the movies, shows and
++/// libraries picked in <see cref="UserSyncConfig.ExcludedItemIds"/>,
++/// <see cref="UserSyncConfig.ExcludedLibraryIds"/> and the collections in
++/// <see cref="UserSyncConfig.ExcludedCollectionIds"/>. An excluded item is left
++/// out of the library snapshot (so no push or pull ever sees it), skipped by
++/// live pushes, and never scrobbled.
++///
++/// Not thread-safe: it caches per-show library lookups, so build a fresh one
++/// per sync run or per live event rather than sharing one.
++/// </summary>
++public sealed class SyncExclusions
++{
++    private readonly HashSet<Guid> _itemIds;
++    private readonly HashSet<Guid> _libraryIds;
++    private readonly ILibraryManager? _libraryManager;
++    private readonly Dictionary<Guid, bool> _libraryCache = new();
++
++    private SyncExclusions(HashSet<Guid> itemIds, HashSet<Guid> libraryIds, ILibraryManager? libraryManager)
++    {
++        _itemIds = itemIds;
++        _libraryIds = libraryIds;
++        _libraryManager = libraryManager;
++    }
++
++    /// <summary>
++    /// Gets a value indicating whether nothing is excluded.
++    /// </summary>
++    public bool IsEmpty => _itemIds.Count == 0 && _libraryIds.Count == 0;
++
++    /// <summary>
++    /// Builds the exclusion rules for one linked user.
++    /// </summary>
++    /// <param name="config">The user's sync config, or null for none.</param>
++    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface, for library lookups.</param>
++    /// <returns>The rules; empty when the user excludes nothing.</returns>
++    public static SyncExclusions For(UserSyncConfig? config, ILibraryManager? libraryManager)
++    {
++        var itemIds = new HashSet<Guid>(config?.ExcludedItemIds ?? Enumerable.Empty<Guid>());
++        var libraryIds = new HashSet<Guid>(config?.ExcludedLibraryIds ?? Enumerable.Empty<Guid>());
++        if (config is not null && libraryManager is not null)
++        {
++            var collectionIds = new HashSet<Guid>(config.ExcludedCollectionIds ?? Enumerable.Empty<Guid>()) { config.ExcludedCollectionId };
++            collectionIds.Remove(Guid.Empty);
++
++            // Everything in a picked collection counts as picked by id: a
++            // show in it covers all its episodes, same as a hand-picked show.
++            foreach (var collectionId in collectionIds)
++            {
++                if (libraryManager.GetItemById(collectionId) is BoxSet collection)
++                {
++                    foreach (var child in collection.GetLinkedChildren())
++                    {
++                        itemIds.Add(child.Id);
++                    }
++                }
++            }
++        }
++
++        itemIds.Remove(Guid.Empty);
++        libraryIds.Remove(Guid.Empty);
++        return new SyncExclusions(itemIds, libraryIds, libraryManager);
++    }
++
++    /// <summary>
++    /// Builds the exclusion rules for one Jellyfin user, read from the
++    /// plugin's current configuration.
++    /// </summary>
++    /// <param name="userId">The Jellyfin user id.</param>
++    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
++    /// <returns>The rules; empty when the user isn't linked or excludes nothing.</returns>
++    public static SyncExclusions ForUser(Guid userId, ILibraryManager? libraryManager)
++    {
++        var config = Plugin.Instance?.Configuration.Users.FirstOrDefault(u => u.JellyfinUserId == userId);
++        return For(config, libraryManager);
++    }
++
++    /// <summary>
++    /// Whether an item is kept out of sync: a movie or show picked by id, an
++    /// episode or season of a picked show, or anything in a picked library.
++    /// </summary>
++    /// <param name="item">The movie, show, season or episode.</param>
++    /// <returns>True when the item must not be synced.</returns>
++    public bool IsExcluded(BaseItem? item)
++    {
++        if (item is null || IsEmpty)
++        {
++            return false;
++        }
++
++        // An episode or season is judged by its show: excluding a show covers
++        // every episode, and every episode of a show lives in the show's library.
++        var ownerId = item switch
++        {
++            Episode episode when !episode.SeriesId.Equals(Guid.Empty) => episode.SeriesId,
++            Season season when !season.SeriesId.Equals(Guid.Empty) => season.SeriesId,
++            _ => item.Id,
++        };
++
++        if (_itemIds.Contains(ownerId) || _itemIds.Contains(item.Id))
++        {
++            return true;
++        }
++
++        if (_libraryIds.Count == 0 || _libraryManager is null)
++        {
++            return false;
++        }
++
++        var owner = item switch
++        {
++            Episode episode => (BaseItem?)episode.Series ?? episode,
++            Season season => (BaseItem?)season.Series ?? season,
++            _ => item,
++        };
++
++        return IsInExcludedLibrary(ownerId, owner);
++    }
++
++    private bool IsInExcludedLibrary(Guid cacheKey, BaseItem item)
++    {
++        if (_libraryCache.TryGetValue(cacheKey, out var cached))
++        {
++            return cached;
++        }
++
++        var excluded = _libraryManager!.GetCollectionFolders(item).Any(folder => _libraryIds.Contains(folder.Id));
++        _libraryCache[cacheKey] = excluded;
++        return excluded;
++    }
++}
+diff --git a/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs b/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs
+index b717a84..eeca7db 100644
+--- a/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs
++++ b/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs
+@@ -91,7 +91,8 @@ public class CollectionSync
+             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
+             Changed,
+             cancellationToken,
+-            allowRemovals).ConfigureAwait(false);
++            allowRemovals,
++            snapshot.ExcludedKeys).ConfigureAwait(false);
+     }
+ 
+     /// <summary>
+diff --git a/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs b/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs
+index 4fc4aaa..c66de85 100644
+--- a/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs
++++ b/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs
+@@ -90,7 +90,8 @@ public class RatingsSync
+             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
+             valueChanged: (known, item) => known.Rating != item.Rating,
+             cancellationToken,
+-            allowRemovals).ConfigureAwait(false);
++            allowRemovals,
++            snapshot.ExcludedKeys).ConfigureAwait(false);
+     }
+ 
+     /// <summary>
+diff --git a/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs b/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs
+index 3c356a6..6bcd93c 100644
+--- a/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs
++++ b/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs
+@@ -302,6 +302,11 @@ public sealed class SyncOrchestrator : IDisposable
+             }
+ 
+             var summary = $"{watchedSummary}, {ratingsSummary}, {collectionSummary}";
++            if (snapshot.ExcludedCount > 0)
++            {
++                summary += string.Format(CultureInfo.InvariantCulture, ", {0} excluded items left out", snapshot.ExcludedCount);
++            }
++
+             _logger.LogInformation("MDBList Sync: run complete - {Summary}", summary);
+             await _stateStore.SetLastRunSummaryAsync(user.Id, summary, cancellationToken).ConfigureAwait(false);
+ 
+diff --git a/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs b/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs
+index c884359..704863e 100644
+--- a/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs
++++ b/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs
+@@ -237,6 +237,13 @@ public class SyncPayloadBuilder
+     /// -- it's simply re-diffed from scratch next run, so once the library
+     /// reads back correctly the very next qualifying run pushes it normally.
+     /// </param>
++    /// <param name="excludedKeys">
++    /// Optional: keys of items the user excluded from sync (see
++    /// <see cref="LibrarySnapshot.ExcludedKeys"/>). A known item under one of
++    /// these is neither pushed nor removed -- excluding an item leaves what
++    /// MDBList already holds for it alone, and it stays in the known-items
++    /// map so un-excluding it later doesn't re-push an unchanged value.
++    /// </param>
+     /// <returns>How many items were pushed as added/removed/skipped.</returns>
+     public async Task<PushResult> DiffAndReconcileAsync(
+         Guid userId,
+@@ -246,7 +253,8 @@ public class SyncPayloadBuilder
+         Func<IReadOnlyCollection<KnownSyncItem>, Task> pushRemove,
+         Func<KnownSyncItem, KnownSyncItem, bool>? valueChanged,
+         CancellationToken cancellationToken,
+-        bool allowRemovals = false)
++        bool allowRemovals = false,
++        IReadOnlySet<string>? excludedKeys = null)
+     {
+         var known = await _stateStore.GetKnownItemsAsync(userId, category, cancellationToken).ConfigureAwait(false);
+ 
+@@ -262,7 +270,7 @@ public class SyncPayloadBuilder
+         var toRemove = new List<KnownSyncItem>();
+         foreach (var (key, item) in known)
+         {
+-            if (!currentItems.ContainsKey(key))
++            if (!currentItems.ContainsKey(key) && !(excludedKeys?.Contains(key) ?? false))
+             {
+                 toRemove.Add(item);
+             }
+diff --git a/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs b/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs
+index 918d28d..f5edcdd 100644
+--- a/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs
++++ b/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs
+@@ -91,7 +91,8 @@ public class WatchedSync
+             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
+             valueChanged: (known, item) => known.WatchedAt != item.WatchedAt,
+             cancellationToken,
+-            allowRemovals).ConfigureAwait(false);
++            allowRemovals,
++            snapshot.ExcludedKeys).ConfigureAwait(false);
+     }
+ 
+     /// <summary>
+-- 
+2.43.0
+

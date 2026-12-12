@@ -1,0 +1,131 @@
+name: 'Fork: rebuild on upstream release'
+
+# Builds upstream's newest release with fork/exclude.patch applied, publishes it
+# as a release of this fork, and adds it to this fork's Jellyfin repository
+# manifest (gh-pages). Never pushes code, so it needs no extra token.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and release even if this version already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+env:
+  UPSTREAM: https://github.com/MDBList/jellyfin-plugin-mdblist.git
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork files
+        uses: actions/checkout@v4
+        with:
+          path: fork-repo
+
+      - name: Keep the daily schedule switched on
+        # GitHub turns off schedules after 60 days without commits.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/fork-release.yaml/enable" || true
+
+      - name: Work out versions
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UP_TAG=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -1)
+          IFS=. read -r A B C D <<< "${UP_TAG#v}"
+          REV=$(tr -dc 0-9 < fork-repo/fork/revision); REV=${REV:-0}
+          # Upstream 1.0.0.21 -> fork 1.100.0.210 (+ fork revision): always
+          # above upstream, so Jellyfin never swaps the fork for the original.
+          VERSION="$A.$((B + 100)).$C.$((D * 10 + REV))"
+          echo "up_tag=$UP_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "v$VERSION already released, nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Building upstream $UP_TAG as fork v$VERSION"
+          fi
+
+      - name: Get upstream release and apply the patch
+        if: steps.v.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --depth 1 --branch "${{ steps.v.outputs.up_tag }}" "$UPSTREAM" src
+          cd src
+          if ! git apply --3way ../fork-repo/fork/exclude.patch; then
+            TITLE="Patch no longer applies to upstream ${{ steps.v.outputs.up_tag }}"
+            if ! gh issue list -R "$GITHUB_REPOSITORY" --state open --search "$TITLE in:title" --json number --jq '.[0].number' | grep -q .; then
+              gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" \
+                --body "fork/exclude.patch has conflicts with upstream ${{ steps.v.outputs.up_tag }}. The installed plugin keeps working; update the patch, then run this workflow again."
+            fi
+            exit 1
+          fi
+
+      - name: Setup .NET
+        if: steps.v.outputs.skip == 'false'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build and test
+        if: steps.v.outputs.skip == 'false'
+        working-directory: src
+        run: |
+          dotnet build Jellyfin.Plugin.MDBList.sln -c Release
+          dotnet test Jellyfin.Plugin.MDBList.sln -c Release --no-build
+
+      - name: Package with JPRM
+        if: steps.v.outputs.skip == 'false'
+        working-directory: src
+        run: |
+          pip install --user jprm
+          export PATH="$PATH:$HOME/.local/bin"
+          mkdir -p ../artifacts
+          jprm plugin build . -o ../artifacts -v "${{ steps.v.outputs.version }}" --dotnet-framework net9.0
+
+      - name: Create the release
+        if: steps.v.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "${{ steps.v.outputs.tag }}" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "${{ steps.v.outputs.tag }}" artifacts/*.zip -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "${{ steps.v.outputs.tag }}" \
+            --notes "Upstream ${{ steps.v.outputs.up_tag }} with the exclude-from-sync patch (fork revision $(cat fork-repo/fork/revision))."
+
+      - name: Update the repository manifest
+        if: steps.v.outputs.skip == 'false'
+        run: |
+          export PATH="$PATH:$HOME/.local/bin"
+          mkdir -p public
+          cd fork-repo
+          git fetch origin gh-pages 2>/dev/null || true
+          git show origin/gh-pages:manifest.json > ../public/manifest.json 2>/dev/null || rm -f ../public/manifest.json
+          cd ..
+          [ -s public/manifest.json ] || jprm repo init public
+          ZIP=$(basename artifacts/*.zip)
+          jprm repo add public "artifacts/$ZIP" \
+            -u "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/gh-pages" \
+            -U "https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.v.outputs.tag }}/$ZIP"
+
+      - name: Publish manifest to gh-pages
+        if: steps.v.outputs.skip == 'false'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./public
+          publish_branch: gh-pages
