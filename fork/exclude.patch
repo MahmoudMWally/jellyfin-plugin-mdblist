@@ -500,7 +500,7 @@ index 4736ac0..7dcad18 100644
          {
              return;
 diff --git a/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs b/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
-index 0c32466..bdaf287 100644
+index 0c32466..b8ee1ae 100644
 --- a/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
 +++ b/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
 @@ -22,6 +22,7 @@ public class LibrarySnapshot
@@ -511,9 +511,9 @@ index 0c32466..bdaf287 100644
  
      // Highest local episode number per show-id + season, under every
      // provider id the show carries -- see IsImplausibleEpisode.
-@@ -147,18 +148,34 @@ public class LibrarySnapshot
-         return (end, false);
-     }
+@@ -67,6 +68,20 @@ public class LibrarySnapshot
+     /// </summary>
+     public IReadOnlyList<string> SuspectEpisodeRanges => _suspectEpisodeRanges;
  
 +    /// <summary>
 +    /// Gets the count of movies and episodes left out because the user
@@ -530,8 +530,9 @@ index 0c32466..bdaf287 100644
 +    public IReadOnlySet<string> ExcludedKeys => _excludedKeys;
 +
      /// <summary>
-     /// Builds a snapshot of one Jellyfin user's movie and episode library.
-     /// </summary>
+     /// Whether a remembered episode could not have come from any real file in
+     /// this library: its show and season are here, but its number lies more
+@@ -153,12 +168,14 @@ public class LibrarySnapshot
      /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
      /// <param name="userDataManager">Instance of the <see cref="IUserDataManager"/> interface.</param>
      /// <param name="user">The Jellyfin user whose watched/rating state to read.</param>
