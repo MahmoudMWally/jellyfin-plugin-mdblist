@@ -1,30 +1,3 @@
-From a7b0ac60fc9b0b9a8d3ca7cb94268f420842e3cb Mon Sep 17 00:00:00 2001
-From: Mahmoud <noreply@example.invalid>
-Date: Sat, 12 Dec 2026 12:44:47 +0000
-Subject: [PATCH] Keep chosen shows and movies out of MDBList sync
-
-Per-user exclude collections, libraries and picked titles. Excluded items
-are left out of every sync, live push and scrobble, and nothing already on
-MDBList is removed for them.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- .../SyncExclusionsTests.cs                    |  63 ++++
- .../Configuration/UserSyncConfig.cs           |  38 +++
- .../Configuration/configPage.html             | 274 +++++++++++++++++-
- .../Events/LiveSyncService.cs                 |  12 +
- .../Events/PlaybackScrobbleService.cs         |   9 +-
- .../Library/LibrarySnapshot.cs                |  57 +++-
- .../Library/SyncExclusions.cs                 | 142 +++++++++
- .../Sync/CollectionSync.cs                    |   3 +-
- Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs   |   3 +-
- .../Sync/SyncOrchestrator.cs                  |   5 +
- .../Sync/SyncPayloadBuilder.cs                |  12 +-
- Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs   |   3 +-
- 12 files changed, 607 insertions(+), 14 deletions(-)
- create mode 100644 Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs
- create mode 100644 Jellyfin.Plugin.MDBList/Library/SyncExclusions.cs
-
 diff --git a/Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs b/Jellyfin.Plugin.MDBList.Tests/SyncExclusionsTests.cs
 new file mode 100644
 index 0000000..8fbd678
@@ -95,7 +68,7 @@ index 0000000..8fbd678
 +    }
 +}
 diff --git a/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs b/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs
-index 4cfab57..ca08882 100644
+index c1e3899..6abe8a3 100644
 --- a/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs
 +++ b/Jellyfin.Plugin.MDBList/Configuration/UserSyncConfig.cs
 @@ -1,4 +1,6 @@
@@ -470,44 +443,12 @@ index d116494..fd7c8c9 100644
                      ApiClient.updatePluginConfiguration(MDBListConfig.pluginUniqueId, config).then(function () {
                          Dashboard.hideLoadingMsg();
 diff --git a/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs b/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs
-index 6e90ee1..ed90941 100644
+index 655aaf1..25ee9e0 100644
 --- a/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs
 +++ b/Jellyfin.Plugin.MDBList/Events/LiveSyncService.cs
-@@ -41,6 +41,7 @@ public class LiveSyncService
+@@ -148,6 +148,14 @@ public class LiveSyncService
  
-     private readonly IUserManager _userManager;
-     private readonly IUserDataManager _userDataManager;
-+    private readonly ILibraryManager _libraryManager;
-     private readonly OAuthService _oauthService;
-     private readonly WatchedSync _watchedSync;
-     private readonly RatingsSync _ratingsSync;
-@@ -52,6 +53,7 @@ public class LiveSyncService
-     /// </summary>
-     /// <param name="userManager">Instance of the <see cref="IUserManager"/> interface.</param>
-     /// <param name="userDataManager">Instance of the <see cref="IUserDataManager"/> interface.</param>
-+    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
-     /// <param name="oauthService">Instance of the <see cref="OAuthService"/>.</param>
-     /// <param name="watchedSync">Instance of the <see cref="WatchedSync"/>.</param>
-     /// <param name="ratingsSync">Instance of the <see cref="RatingsSync"/>.</param>
-@@ -60,6 +62,7 @@ public class LiveSyncService
-     public LiveSyncService(
-         IUserManager userManager,
-         IUserDataManager userDataManager,
-+        ILibraryManager libraryManager,
-         OAuthService oauthService,
-         WatchedSync watchedSync,
-         RatingsSync ratingsSync,
-@@ -68,6 +71,7 @@ public class LiveSyncService
-     {
-         _userManager = userManager;
-         _userDataManager = userDataManager;
-+        _libraryManager = libraryManager;
-         _oauthService = oauthService;
-         _watchedSync = watchedSync;
-         _ratingsSync = ratingsSync;
-@@ -144,6 +148,14 @@ public class LiveSyncService
- 
-     private async Task HandleAsync(Guid userId, BaseItem item, UserItemData userData, bool pushWatched, bool pushRating, DateTime? finishedAt)
+     internal async Task HandleAsync(Guid userId, BaseItem item, UserItemData userData, bool pushWatched, bool pushRating, DateTime? finishedAt)
      {
 +        // Checked here, off the caller's thread: a library exclusion looks up
 +        // the item's library, which needn't hold up an API request.
@@ -518,13 +459,13 @@ index 6e90ee1..ed90941 100644
 +        }
 +
          var handle = _orchestrator.TryLock();
+         var waited = false;
          if (handle is null)
-         {
 diff --git a/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs b/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs
-index fc1af3f..b866a67 100644
+index 4736ac0..7dcad18 100644
 --- a/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs
 +++ b/Jellyfin.Plugin.MDBList/Events/PlaybackScrobbleService.cs
-@@ -54,6 +54,7 @@ public sealed class PlaybackScrobbleService
+@@ -62,6 +62,7 @@ public sealed class PlaybackScrobbleService
  
      private readonly OAuthService _oauthService;
      private readonly MDBListApiClient _apiClient;
@@ -532,7 +473,7 @@ index fc1af3f..b866a67 100644
      private readonly ILogger<PlaybackScrobbleService> _logger;
      private readonly ConcurrentDictionary<string, SessionState> _sessions = new(StringComparer.Ordinal);
  
-@@ -66,11 +67,13 @@ public sealed class PlaybackScrobbleService
+@@ -74,11 +75,13 @@ public sealed class PlaybackScrobbleService
      /// </summary>
      /// <param name="oauthService">Instance of the <see cref="OAuthService"/>.</param>
      /// <param name="apiClient">Instance of the <see cref="MDBListApiClient"/>.</param>
@@ -547,7 +488,7 @@ index fc1af3f..b866a67 100644
          _logger = logger;
      }
  
-@@ -215,6 +218,10 @@ public sealed class PlaybackScrobbleService
+@@ -223,6 +226,10 @@ public sealed class PlaybackScrobbleService
              userIds.RemoveAll(id => _pausedUntil.TryGetValue(id, out var until) && now < until);
          }
  
@@ -559,20 +500,20 @@ index fc1af3f..b866a67 100644
          {
              return;
 diff --git a/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs b/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
-index 3c691f6..23280b7 100644
+index 0c32466..bdaf287 100644
 --- a/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
 +++ b/Jellyfin.Plugin.MDBList/Library/LibrarySnapshot.cs
-@@ -21,6 +21,7 @@ public class LibrarySnapshot
-     private readonly Dictionary<string, SnapshotItem> _episodeIndex = new(StringComparer.Ordinal);
+@@ -22,6 +22,7 @@ public class LibrarySnapshot
      private readonly List<SnapshotItem> _movies = [];
      private readonly List<SnapshotItem> _episodes = [];
+     private readonly List<string> _suspectEpisodeRanges = [];
 +    private readonly HashSet<string> _excludedKeys = new(StringComparer.Ordinal);
  
-     /// <summary>
-     /// Gets every movie in the snapshot, whether or not it mapped to any
-@@ -46,18 +47,34 @@ public class LibrarySnapshot
-     /// </summary>
-     public int UnmappableEpisodeCount { get; private set; }
+     // Highest local episode number per show-id + season, under every
+     // provider id the show carries -- see IsImplausibleEpisode.
+@@ -147,18 +148,34 @@ public class LibrarySnapshot
+         return (end, false);
+     }
  
 +    /// <summary>
 +    /// Gets the count of movies and episodes left out because the user
@@ -608,8 +549,8 @@ index 3c691f6..23280b7 100644
          return snapshot;
      }
  
-@@ -85,7 +102,7 @@ public class LibrarySnapshot
-         return ItemKeys.FindEpisodeMatch(_episodeIndex, showIds, season, episode, episodeIds);
+@@ -219,7 +236,7 @@ public class LibrarySnapshot
+         }
      }
  
 -    private void AddMovies(ILibraryManager libraryManager, IUserDataManager userDataManager, User user)
@@ -617,7 +558,7 @@ index 3c691f6..23280b7 100644
      {
          var query = new InternalItemsQuery
          {
-@@ -104,6 +121,18 @@ public class LibrarySnapshot
+@@ -238,6 +255,18 @@ public class LibrarySnapshot
                  continue;
              }
  
@@ -636,7 +577,7 @@ index 3c691f6..23280b7 100644
              var userData = userDataManager.GetUserData(user, item);
              var record = new SnapshotItem
              {
-@@ -128,7 +157,7 @@ public class LibrarySnapshot
+@@ -262,7 +291,7 @@ public class LibrarySnapshot
          }
      }
  
@@ -645,7 +586,7 @@ index 3c691f6..23280b7 100644
      {
          var query = new InternalItemsQuery
          {
-@@ -154,10 +183,26 @@ public class LibrarySnapshot
+@@ -288,10 +317,32 @@ public class LibrarySnapshot
                  continue;
              }
  
@@ -656,7 +597,13 @@ index 3c691f6..23280b7 100644
 +            if (exclusions.IsExcluded(episode))
 +            {
 +                ExcludedCount++;
-+                for (var number = startNumber; number <= (episode.IndexNumberEnd ?? startNumber); number++)
++
++                // Same range rule as below. The season is registered too, so
++                // phantom episodes of an excluded show are still dropped from
++                // sync state instead of being pushed as removals.
++                var (excludedEnd, _) = ResolveEpisodeRangeEnd(startNumber, episode.IndexNumberEnd);
++                RegisterSeasonEpisode(showIds, season, excludedEnd);
++                for (var number = startNumber; number <= excludedEnd; number++)
 +                {
 +                    var excludedKey = ItemKeys.CanonicalEpisodeKey(showIds, season, number);
 +                    if (excludedKey is not null)
@@ -822,38 +769,38 @@ index 0000000..84892b8
 +    }
 +}
 diff --git a/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs b/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs
-index b717a84..eeca7db 100644
+index 92fe0d3..52fef78 100644
 --- a/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs
 +++ b/Jellyfin.Plugin.MDBList/Sync/CollectionSync.cs
-@@ -91,7 +91,8 @@ public class CollectionSync
-             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
+@@ -93,7 +93,8 @@ public class CollectionSync
              Changed,
              cancellationToken,
--            allowRemovals).ConfigureAwait(false);
-+            allowRemovals,
-+            snapshot.ExcludedKeys).ConfigureAwait(false);
+             allowRemovals,
+-            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode)).ConfigureAwait(false);
++            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode),
++            excludedKeys: snapshot.ExcludedKeys).ConfigureAwait(false);
      }
  
      /// <summary>
 diff --git a/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs b/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs
-index 4fc4aaa..c66de85 100644
+index 8d3ae27..73ccbb2 100644
 --- a/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs
 +++ b/Jellyfin.Plugin.MDBList/Sync/RatingsSync.cs
-@@ -90,7 +90,8 @@ public class RatingsSync
-             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
+@@ -91,7 +91,8 @@ public class RatingsSync
              valueChanged: (known, item) => known.Rating != item.Rating,
              cancellationToken,
--            allowRemovals).ConfigureAwait(false);
-+            allowRemovals,
-+            snapshot.ExcludedKeys).ConfigureAwait(false);
+             allowRemovals,
+-            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode)).ConfigureAwait(false);
++            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode),
++            excludedKeys: snapshot.ExcludedKeys).ConfigureAwait(false);
      }
  
      /// <summary>
 diff --git a/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs b/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs
-index 3c356a6..6bcd93c 100644
+index d069059..dbaf9dd 100644
 --- a/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs
 +++ b/Jellyfin.Plugin.MDBList/Sync/SyncOrchestrator.cs
-@@ -302,6 +302,11 @@ public sealed class SyncOrchestrator : IDisposable
+@@ -306,6 +306,11 @@ public sealed class SyncOrchestrator : IDisposable
              }
  
              var summary = $"{watchedSummary}, {ratingsSummary}, {collectionSummary}";
@@ -866,12 +813,12 @@ index 3c356a6..6bcd93c 100644
              await _stateStore.SetLastRunSummaryAsync(user.Id, summary, cancellationToken).ConfigureAwait(false);
  
 diff --git a/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs b/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs
-index c884359..704863e 100644
+index be1426f..e04376d 100644
 --- a/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs
 +++ b/Jellyfin.Plugin.MDBList/Sync/SyncPayloadBuilder.cs
-@@ -237,6 +237,13 @@ public class SyncPayloadBuilder
-     /// -- it's simply re-diffed from scratch next run, so once the library
-     /// reads back correctly the very next qualifying run pushes it normally.
+@@ -423,6 +423,13 @@ public class SyncPayloadBuilder
+     /// MDBList never stored them -- so they neither flood the removal push
+     /// nor keep tripping the removal circuit-breaker on every run.
      /// </param>
 +    /// <param name="excludedKeys">
 +    /// Optional: keys of items the user excluded from sync (see
@@ -883,17 +830,17 @@ index c884359..704863e 100644
      /// <returns>How many items were pushed as added/removed/skipped.</returns>
      public async Task<PushResult> DiffAndReconcileAsync(
          Guid userId,
-@@ -246,7 +253,8 @@ public class SyncPayloadBuilder
-         Func<IReadOnlyCollection<KnownSyncItem>, Task> pushRemove,
+@@ -433,7 +440,8 @@ public class SyncPayloadBuilder
          Func<KnownSyncItem, KnownSyncItem, bool>? valueChanged,
          CancellationToken cancellationToken,
--        bool allowRemovals = false)
-+        bool allowRemovals = false,
+         bool allowRemovals = false,
+-        Func<KnownSyncItem, bool>? isPhantom = null)
++        Func<KnownSyncItem, bool>? isPhantom = null,
 +        IReadOnlySet<string>? excludedKeys = null)
      {
          var known = await _stateStore.GetKnownItemsAsync(userId, category, cancellationToken).ConfigureAwait(false);
  
-@@ -262,7 +270,7 @@ public class SyncPayloadBuilder
+@@ -462,7 +470,7 @@ public class SyncPayloadBuilder
          var toRemove = new List<KnownSyncItem>();
          foreach (var (key, item) in known)
          {
@@ -903,19 +850,16 @@ index c884359..704863e 100644
                  toRemove.Add(item);
              }
 diff --git a/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs b/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs
-index 918d28d..f5edcdd 100644
+index fa53131..ccc7ebc 100644
 --- a/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs
 +++ b/Jellyfin.Plugin.MDBList/Sync/WatchedSync.cs
-@@ -91,7 +91,8 @@ public class WatchedSync
-             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
+@@ -92,7 +92,8 @@ public class WatchedSync
              valueChanged: (known, item) => known.WatchedAt != item.WatchedAt,
              cancellationToken,
--            allowRemovals).ConfigureAwait(false);
-+            allowRemovals,
-+            snapshot.ExcludedKeys).ConfigureAwait(false);
+             allowRemovals,
+-            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode)).ConfigureAwait(false);
++            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode),
++            excludedKeys: snapshot.ExcludedKeys).ConfigureAwait(false);
      }
  
      /// <summary>
--- 
-2.43.0
-
