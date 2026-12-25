@@ -64,7 +64,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git clone --quiet --depth 1 --branch "${{ steps.v.outputs.up_tag }}" "$UPSTREAM" src
+          # Full history: --3way needs the older file versions the patch was made from.
+          git clone --quiet --branch "${{ steps.v.outputs.up_tag }}" "$UPSTREAM" src
           cd src
           if ! git apply --3way ../fork-repo/fork/exclude.patch; then
             TITLE="Patch no longer applies to upstream ${{ steps.v.outputs.up_tag }}"
