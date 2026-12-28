@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout fork files
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: fork-repo
 
@@ -78,7 +78,7 @@ jobs:
 
       - name: Setup .NET
         if: steps.v.outputs.skip == 'false'
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '9.0.x'
 
